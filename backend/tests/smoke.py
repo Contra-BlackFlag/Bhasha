@@ -15,12 +15,11 @@ from backend.models import LANGUAGES
 BASE = "http://localhost:3000"
 
 
-async def turn(clip, sample_rate, languages, speaker):
+async def exchange(metadata, payload=None):
     async with connect("ws://localhost:3000/ws", origin=BASE) as socket:
-        await socket.send(json.dumps({
-            "type": "turn", "languages": languages, "speaker": speaker, "rate": sample_rate,
-        }))
-        await socket.send(clip)
+        await socket.send(json.dumps(metadata))
+        if payload is not None:
+            await socket.send(payload)
         states = []
         while True:
             reply = json.loads(await asyncio.wait_for(socket.recv(), 45))
@@ -28,10 +27,16 @@ async def turn(clip, sample_rate, languages, speaker):
                 break
             states.append(reply["state"])
         if reply["type"] == "result":
-            assert states == ["Recognising", "Translating"], states
-            wav = await asyncio.wait_for(socket.recv(), 10)
-            assert_voice_wav(wav)
+            expected = ["Recognising", "Translating"] if payload is not None else ["Translating"]
+            assert states == expected, states
+            assert_voice_wav(await asyncio.wait_for(socket.recv(), 10))
         return reply
+
+
+async def turn(clip, sample_rate, languages, speaker):
+    return await exchange({
+        "type": "turn", "languages": languages, "speaker": speaker, "rate": sample_rate,
+    }, clip)
 
 
 def assert_voice_wav(wav):
@@ -81,6 +86,20 @@ async def main():
             assert "hear" in reply["translated"].lower(), reply
 
     reply = await turn(bytes(32000), 16000, ["en", "hi"], 0)
+    assert reply["type"] == "repeat", reply
+
+    correction = {"type": "correction", "languages": ["mr", "en"], "speaker": 0}
+    for original, expected in (
+        ("माझं नाव दीपक आहे", "My name is Deepak."),
+        ("मी किरणला भेटायला जात आहे", "Kiran"),
+        ("दीपक लावा", "lamp"),
+        ("माझं नाव हर्षद कुलकर्णी आहे", "Kulkarni"),
+    ):
+        reply = await exchange({**correction, "text": original})
+        print(f"Correction {original}: {reply}", flush=True)
+        assert reply["type"] == "result" and reply["original"] == original, reply
+        assert reply["channel"] == "right" and expected.casefold() in reply["translated"].casefold(), reply
+    reply = await exchange({**correction, "text": " "})
     assert reply["type"] == "repeat", reply
 
 

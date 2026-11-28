@@ -16,6 +16,7 @@ from .voices import NeuralVoices
 
 log = logging.getLogger("uvicorn.error")
 MAX_AUDIO = 2400000
+MAX_TRANSCRIPT_LENGTH = 500
 
 
 def direction(languages, speaker):
@@ -126,23 +127,34 @@ async def conversation(ws: WebSocket):
             raw = await ws.receive_text()
             try:
                 turn = json.loads(raw)
-                if not isinstance(turn, dict) or turn.get("type") != "turn":
+                if not isinstance(turn, dict) or turn.get("type") not in ("turn", "correction"):
                     raise ValueError
                 source, target, channel = direction(turn.get("languages"), turn.get("speaker"))
-                rate = turn.get("rate")
+                correction = turn["type"] == "correction"
+                original = turn.get("text") if correction else None
+                if correction and (
+                    not isinstance(original, str)
+                    or not 0 < len(original.strip()) <= MAX_TRANSCRIPT_LENGTH
+                    or not any(char.isalnum() for char in original)
+                ):
+                    await ws.send_json({"type": "repeat", "message": "Enter a non-empty correction up to 500 characters."})
+                    continue
             except ValueError:
                 await ws.close(code=1003, reason="Invalid turn metadata")
                 return
-            payload = await ws.receive_bytes()
+            payload = None if correction else await ws.receive_bytes()
             pipeline = runtime.pipeline
             if pipeline is None:
                 await ws.send_json({"type": "error", "message": runtime.status["message"]})
                 continue
             try:
-                audio = decode_audio(payload, rate)
                 async with app.state.inference:
-                    await ws.send_json({"type": "state", "state": "Recognising"})
-                    original = await asyncio.to_thread(pipeline.recognise, audio, source)
+                    if correction:
+                        original = original.strip()
+                    else:
+                        audio = decode_audio(payload, turn.get("rate"))
+                        await ws.send_json({"type": "state", "state": "Recognising"})
+                        original = await asyncio.to_thread(pipeline.recognise, audio, source)
                     await ws.send_json({"type": "state", "state": "Translating"})
                     translated, wav = await asyncio.to_thread(pipeline.render, original, source, target)
                 await ws.send_json({"type": "result", "original": original, "translated": translated,

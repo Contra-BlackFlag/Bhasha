@@ -7,6 +7,8 @@ import urllib.request
 from pathlib import Path
 from typing import Protocol
 
+from .names import mask_names, restore_names
+
 LANGUAGES = {"hi": "Hindi", "mr": "Marathi", "en": "English"}
 
 
@@ -213,11 +215,19 @@ class Pipeline:
         if source == target:
             translated = original
         else:
-            translated = self.understanding.contextual_translation(original, source, target)
-            if not translated:
-                translated = self.translation.translate(original, source, target)
+            masked, names = mask_names(original, source, target)
+            if names:
+                translated = restore_names(self.translation.translate(masked, source, target), names)
+                if translated is None:
+                    raise RepeatTurn("I couldn't preserve the name in that phrase. Please repeat it.")
+            else:
+                translated = self.understanding.contextual_translation(original, source, target)
+                if not translated:
+                    translated = self.translation.translate(original, source, target)
         if not translated or numbers(original) != numbers(translated):
             raise RepeatTurn("The translation was incomplete or changed a number. Please repeat in a shorter phrase.")
+        if source == "mr" and source != target and len(original.split()) >= 4 and len(translated.split()) < 2:
+            raise RepeatTurn("I only caught part of the translation. Please repeat the phrase.")
         if source != target and len(original.split()) >= 3 and translated.casefold() == original.casefold():
             raise RepeatTurn("I couldn't translate that phrase. Please repeat in a shorter phrase.")
         return translated, self.synthesis.speak(translated, target)

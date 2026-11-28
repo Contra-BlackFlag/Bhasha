@@ -77,3 +77,47 @@ class PipelineTests(unittest.TestCase):
         resampled = decode_audio(tone.tobytes(), rate)
         self.assertEqual(len(resampled), 16000)
         self.assertLess(np.sqrt(np.mean(resampled[100:-100] ** 2)), 0.01)
+
+    def test_marathi_introduction_preserves_name_in_text_and_voice(self):
+        self.translation.translate.return_value = "My name is ZXQNAME."
+        self.synthesis.speak.return_value = b"audio"
+        result, _ = self.pipeline.render("माझं नाव दीपक आहे", "mr", "en")
+        self.assertEqual(result, "My name is Deepak.")
+        self.translation.translate.assert_called_once_with("माझं नाव ZXQNAME आहे", "mr", "en")
+        self.synthesis.speak.assert_called_once_with(result, "en")
+
+    def test_marathi_contact_keeps_name_suffix_for_translation(self):
+        self.translation.translate.return_value = "I'm going to meet ZXQNAME."
+        result, _ = self.pipeline.render("मी किरणला भेटायला जात आहे", "mr", "en")
+        self.assertEqual(result, "I'm going to meet Kiran.")
+        self.translation.translate.assert_called_once_with("मी ZXQNAMEला भेटायला जात आहे", "mr", "en")
+
+    def test_marathi_dictionary_meaning_is_preserved_outside_person_context(self):
+        self.translation.translate.return_value = "Light the lamp."
+        result, _ = self.pipeline.render("दीपक लावा", "mr", "en")
+        self.assertEqual(result, "Light the lamp.")
+        self.translation.translate.assert_called_once_with("दीपक लावा", "mr", "en")
+
+    def test_question_about_a_name_still_translates_normally(self):
+        text = "तुमचं नाव काय आहे?"
+        self.translation.translate.return_value = "What is your name?"
+        self.pipeline.render(text, "mr", "en")
+        self.translation.translate.assert_called_once_with(text, "mr", "en")
+
+    def test_missing_protected_name_requests_repeat_without_audio(self):
+        self.translation.translate.return_value = "My name is Lamp."
+        with self.assertRaises(RepeatTurn):
+            self.pipeline.render("माझं नाव दीपक आहे", "mr", "en")
+        self.synthesis.speak.assert_not_called()
+
+    def test_name_only_marathi_output_requests_repeat(self):
+        self.translation.translate.return_value = "Deepak."
+        with self.assertRaises(RepeatTurn):
+            self.pipeline.render("उद्या मला बाजारात जायचे आहे", "mr", "en")
+        self.synthesis.speak.assert_not_called()
+
+    def test_protected_full_name_without_the_rest_of_the_sentence_requests_repeat(self):
+        self.translation.translate.return_value = "ZXQNAME."
+        with self.assertRaises(RepeatTurn):
+            self.pipeline.render("माझं नाव दीपक Patil आहे", "mr", "en")
+        self.synthesis.speak.assert_not_called()
