@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import Mock
 
 from backend.app import decode_audio, direction
-from backend.models import ConversationRecognition, Pipeline, RepeatTurn, SignalCheck
+from backend.models import ConversationRecognition, Pipeline, RepeatTurn, SignalCheck, numbers
 
 
 class PipelineTests(unittest.TestCase):
@@ -121,3 +121,17 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(RepeatTurn):
             self.pipeline.render("माझं नाव दीपक Patil आहे", "mr", "en")
         self.synthesis.speak.assert_not_called()
+
+    def test_numeric_formatting_and_significance(self):
+        self.assertEqual(numbers("₹१,२५,०००.५०"), numbers("125000.50 rupees"))
+        self.assertEqual(numbers("1 200"), numbers("1200"))
+        self.assertNotEqual(numbers("३.५०"), numbers("३ ५०"))
+        self.assertNotEqual(numbers("08:30"), numbers("08:03"))
+        self.assertNotEqual(numbers("2026-11-28"), numbers("2026-12-28"))
+        self.assertNotEqual(numbers("-5"), numbers("5"))
+        self.assertNotEqual(numbers("0123456789"), numbers("123456789"))
+
+    def test_short_marathi_translation_is_allowed(self):
+        self.translation.translate.return_value = "Sorry."
+        answer, _ = self.pipeline.render("कृपया मला माफ करा", "mr", "en")
+        self.assertEqual(answer, "Sorry.")

@@ -7,6 +7,7 @@ import io
 import json
 import urllib.request
 import wave
+from time import monotonic
 
 from websockets.asyncio.client import connect
 
@@ -77,8 +78,9 @@ async def main():
         languages = [source, target] if speaker == 0 else [target, source]
         channel = "right" if speaker == 0 else "left"
         clip, rate = clips[source]
+        started = monotonic()
         reply = await turn(clip, rate, languages, speaker)
-        print(f"WebSocket {source} → {target}, {channel}: {reply}", flush=True)
+        print(f"WebSocket {source} → {target}, {channel}, {monotonic() - started:.2f}s: {reply}", flush=True)
         assert reply["type"] == "result", reply
         assert reply["channel"] == channel and reply["target"] == target
         assert reply["original"] and reply["translated"]
@@ -87,6 +89,20 @@ async def main():
 
     reply = await turn(bytes(32000), 16000, ["en", "hi"], 0)
     assert reply["type"] == "repeat", reply
+
+    from websockets.exceptions import ConnectionClosedError
+
+    async with connect("ws://localhost:3000/ws", origin=BASE) as disconnected:
+        await disconnected.send(json.dumps({"type": "turn", "languages": ["mr", "en"], "speaker": 0, "rate": 16000}))
+    async with connect("ws://localhost:3000/ws", origin=BASE) as wrong_frame:
+        await wrong_frame.send(json.dumps({"type": "turn", "languages": ["mr", "en"], "speaker": 0, "rate": 16000}))
+        await wrong_frame.send("unexpected")
+        try:
+            await wrong_frame.recv()
+        except ConnectionClosedError as exc:
+            assert exc.rcvd.code == 1003
+        else:
+            raise AssertionError("Expected a protocol close for invalid audio frame")
 
     correction = {"type": "correction", "languages": ["mr", "en"], "speaker": 0}
     for original, expected in (

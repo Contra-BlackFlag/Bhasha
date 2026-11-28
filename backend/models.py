@@ -4,10 +4,11 @@ import os
 import re
 import unicodedata
 import urllib.request
-from pathlib import Path
 from typing import Protocol
+from http.client import HTTPException
 
-from .names import mask_names, restore_names
+from .assets import model_snapshot
+from .names import is_known_name, mask_names, restore_names
 
 LANGUAGES = {"hi": "Hindi", "mr": "Marathi", "en": "English"}
 
@@ -50,8 +51,13 @@ class Whisper:
     def __init__(self, threads):
         from faster_whisper import WhisperModel
 
-        self.model = WhisperModel(os.getenv("WHISPER_MODEL", "small"), device="cpu",
-                                  compute_type="int8", cpu_threads=threads)
+        selected = os.getenv("WHISPER_MODEL", "small")
+        if selected == "small":
+            selected = str(model_snapshot(
+                "Systran/faster-whisper-small", "536b0662742c02347bc0e980a01041f333bce120",
+                ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"],
+            ))
+        self.model = WhisperModel(selected, device="cpu", compute_type="int8", cpu_threads=threads)
         if not self.model.model.is_multilingual:
             raise ValueError("Choose a multilingual Whisper model, such as small.")
 
@@ -81,13 +87,10 @@ class IndicSpeech:
     def __init__(self, threads):
         import sherpa_onnx
         from faster_whisper.vad import VadOptions
-        from huggingface_hub import snapshot_download
-
-        path = Path(snapshot_download(
-            "parismitaglobalsolutions/indicconformer-sherpa-onnx",
-            revision="9721eb71eea141fae0982cfcdb9dd2e3d4953c4a",
-            allow_patterns=["hi/model.int8.onnx", "mr/model.int8.onnx", "tokens.txt"],
-        ))
+        path = model_snapshot(
+            "parismitaglobalsolutions/indicconformer-sherpa-onnx", "9721eb71eea141fae0982cfcdb9dd2e3d4953c4a",
+            ["hi/model.int8.onnx", "mr/model.int8.onnx", "tokens.txt"],
+        )
         self.models = {
             language: sherpa_onnx.OfflineRecognizer.from_nemo_ctc(
                 model=str(path / language / "model.int8.onnx"),
@@ -131,20 +134,17 @@ class NLLB:
     def __init__(self, threads):
         import ctranslate2
         import sentencepiece
-        from huggingface_hub import hf_hub_download, snapshot_download
-
-        path = snapshot_download(
-            "hong28297/nllb-200-distilled-600m-ct2-int8",
-            revision="e42021f3ed57ef17ff49a2984143f90655994cf0",
-            allow_patterns=["config.json", "model.bin", "shared_vocabulary.json"],
+        path = model_snapshot(
+            "hong28297/nllb-200-distilled-600m-ct2-int8", "e42021f3ed57ef17ff49a2984143f90655994cf0",
+            ["config.json", "model.bin", "shared_vocabulary.json"],
         )
-        tokenizer = hf_hub_download(
-            "facebook/nllb-200-distilled-600M", "sentencepiece.bpe.model",
-            revision="f8d333a098d19b4fd9a8b18f94170487ad3f821d",
-        )
-        self.model = ctranslate2.Translator(path, device="cpu", compute_type="int8",
+        tokenizer = model_snapshot(
+            "facebook/nllb-200-distilled-600M", "f8d333a098d19b4fd9a8b18f94170487ad3f821d",
+            ["sentencepiece.bpe.model"],
+        ) / "sentencepiece.bpe.model"
+        self.model = ctranslate2.Translator(str(path), device="cpu", compute_type="int8",
                                             intra_threads=threads)
-        self.tokenizer = sentencepiece.SentencePieceProcessor(model_file=tokenizer)
+        self.tokenizer = sentencepiece.SentencePieceProcessor(model_file=str(tokenizer))
 
     def translate(self, text, source, target):
         tokens = [self.language_codes[source], *self.tokenizer.encode(text, out_type=str), "</s>"]
@@ -157,11 +157,13 @@ class NLLB:
 
 class LlamaContext:
     """Opt-in, zero-history translation for turns with mixed scripts."""
-    def __init__(self, url):
+    def __init__(self, url, scope="mixed"):
         self.url = url.rstrip("/")
+        self.scope = scope
 
     def contextual_translation(self, text, source, target):
-        if not self.url or not (re.search(r"[A-Za-z]", text) and re.search(r"[\u0900-\u097f]", text)):
+        mixed = re.search(r"[A-Za-z]", text) and re.search(r"[\u0900-\u097f]", text)
+        if not self.url or (self.scope != "all" and not mixed):
             return None
         body = {
             "model": "local",
@@ -176,14 +178,16 @@ class LlamaContext:
                 {"role": "user", "content": text},
             ],
         }
-        request = urllib.request.Request(
-            self.url + "/chat/completions", data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"},
-        )
         try:
+            if not self.url.startswith(("http://", "https://")):
+                return None
+            request = urllib.request.Request(
+                self.url + "/chat/completions", data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json"},
+            )
             with urllib.request.urlopen(request, timeout=8) as response:
-                result = json.load(response)["choices"][0]["message"]["content"].strip()
-        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError):
+                result = json.loads(response.read(16384))["choices"][0]["message"]["content"].strip()
+        except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, HTTPException):
             return None
         script = r"[A-Za-z]" if target == "en" else r"[\u0900-\u097f]"
         if re.search(script, result) and len(result) <= max(35, len(text) * 3) and numbers(text) == numbers(result):
@@ -191,11 +195,21 @@ class LlamaContext:
         return None
 
 
+_NUMBER = re.compile(r"(?:(?<!\w)[+−-])?\d+(?:(?:[.,٫٬:/-]|[   ](?=\d{3}(?!\d)))\d+)*")
+_GROUPED = re.compile(r"(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})*,\d{3})(?:\.\d+)?$")
+
+
 def numbers(text):
-    return [
-        "".join(str(unicodedata.decimal(c)) for c in run)
-        for run in re.findall(r"\d+", text)
-    ]
+    """Normalise digit script and unambiguous thousands separators."""
+    normalised = []
+    for match in _NUMBER.finditer(text):
+        value = "".join(str(unicodedata.decimal(char)) if char.isdecimal() else char for char in match[0])
+        value = value.translate(str.maketrans({"−": "-", "٫": ".", "٬": ",", " ": ",", " ": ",", " ": ","}))
+        sign, amount = (value[0], value[1:]) if value.startswith(("+", "-")) else ("", value)
+        if _GROUPED.fullmatch(amount):
+            amount = amount.replace(",", "")
+        normalised.append(sign + amount)
+    return normalised
 
 
 class Pipeline:
@@ -226,7 +240,7 @@ class Pipeline:
                     translated = self.translation.translate(original, source, target)
         if not translated or numbers(original) != numbers(translated):
             raise RepeatTurn("The translation was incomplete or changed a number. Please repeat in a shorter phrase.")
-        if source == "mr" and source != target and len(original.split()) >= 4 and len(translated.split()) < 2:
+        if source == "mr" and source != target and len(original.split()) >= 4 and is_known_name(translated):
             raise RepeatTurn("I only caught part of the translation. Please repeat the phrase.")
         if source != target and len(original.split()) >= 3 and translated.casefold() == original.casefold():
             raise RepeatTurn("I couldn't translate that phrase. Please repeat in a shorter phrase.")

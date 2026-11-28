@@ -20,6 +20,7 @@ export class Session {
   private timer?: number
   private playback?: AudioBufferSourceNode
   private playbackTimer?: number
+  private disconnectPlayback?: () => void
   private detector = new TurnDetector()
   private previousAudio?: Int16Array
   private previousSpeaker: Speaker = 0
@@ -32,6 +33,9 @@ export class Session {
 
   private update(change: Partial<View>) {
     if (change.state && !canTransition(this.view.state, change.state)) return
+    if (change.state && change.state !== this.view.state) {
+      this.microphone?.getAudioTracks().forEach(track => { track.enabled = change.state === 'Listening' })
+    }
     this.view = {...this.view, ...change}
     this.notify(this.view)
   }
@@ -49,6 +53,7 @@ export class Session {
         return
       }
       if (context.state !== 'running') await context.resume()
+      if (token !== this.epoch) return
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: false},
       })
@@ -69,6 +74,7 @@ export class Session {
       this.input.connect(this.worklet)
       stream.getAudioTracks().forEach(track => track.addEventListener('ended', this.deviceChanged))
       navigator.mediaDevices.addEventListener('devicechange', this.deviceChanged)
+      context.addEventListener('statechange', this.contextChanged)
       this.update({active: true, starting: false, state: 'Listening'})
     } catch (error) {
       if (token !== this.epoch) return
@@ -87,8 +93,25 @@ export class Session {
     }
   }
 
+  private contextChanged = () => {
+    if (this.view.active && this.context?.state !== 'running' &&
+      !['Paused', 'Error'].includes(this.view.state)) {
+      this.pause('Audio was interrupted. Check your output device and tap Resume.')
+    }
+  }
+
   select(speaker: Speaker) {
-    if (!['Listening', 'Paused', 'Error'].includes(this.view.state)) return
+    if (this.view.state === 'Playing Audio') {
+      this.epoch++
+      this.closeSocket()
+      this.stopPlayback()
+      this.detector.reset()
+      this.listenAfter = performance.now() + 250
+      this.update({state: 'Listening', speaker, level: 0, message: 'Playback interrupted. Take your next turn.',
+        canRepeat: !!this.previousResult, canCorrect: !!this.previousAudio})
+      return
+    }
+    if (!['Listening', 'Paused', 'Error'].includes(this.view.state) || speaker === this.view.speaker) return
     this.detector.reset()
     this.update({speaker, level: 0})
   }
@@ -97,7 +120,10 @@ export class Session {
     window.clearTimeout(this.timer)
     const socket = this.socket
     this.socket = undefined
-    socket?.close()
+    if (socket) {
+      socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null
+      socket.close()
+    }
   }
 
   private submit(input: Int16Array | string, speaker: Speaker) {
@@ -147,7 +173,11 @@ export class Session {
           if (event.type === 'error') fail(event.message)
           if (event.type === 'repeat') {
             this.closeSocket()
-            this.update({state: 'Listening', message: event.message, canCorrect: !!this.previousAudio, canRepeat: !!this.previousResult})
+            this.update({
+              state: 'Listening', message: event.message,
+              caption: typeof event.original === 'string' ? event as Caption : this.view.caption,
+              canCorrect: !!this.previousAudio, canRepeat: !!this.previousResult,
+            })
           }
           return
         }
@@ -174,12 +204,10 @@ export class Session {
     if (context.destination.maxChannelCount < 2) throw new Error('Stereo output is unavailable')
     const source = context.createBufferSource()
     source.buffer = audio
-    const disconnect = routeMono(context, source, caption.channel)
+    this.disconnectPlayback = routeMono(context, source, caption.channel)
     source.onended = () => {
-      disconnect()
       if (this.playback !== source) return
-      this.playback = undefined
-      window.clearTimeout(this.playbackTimer)
+      this.releasePlayback()
       this.detector.reset()
       this.listenAfter = performance.now() + 250
       this.update({state: 'Listening', speaker: advance ? other(caption.speaker) : this.view.speaker,
@@ -195,11 +223,18 @@ export class Session {
     }, audio.duration * 1000 + 3500)
   }
 
-  private stopPlayback() {
+  private releasePlayback() {
     window.clearTimeout(this.playbackTimer)
     const playback = this.playback
     this.playback = undefined
-    playback?.stop()
+    if (playback) playback.onended = null
+    this.disconnectPlayback?.()
+    this.disconnectPlayback = undefined
+    return playback
+  }
+
+  private stopPlayback() {
+    this.releasePlayback()?.stop()
   }
 
   pause(message = '') {
@@ -215,7 +250,7 @@ export class Session {
     if (!this.view.active || !['Paused', 'Error'].includes(this.view.state)) return
     const epoch = this.epoch
     try {
-      await this.context!.resume()
+      if (this.context!.state !== 'running') await this.context!.resume()
       if (this.epoch !== epoch) return
       if (this.context!.destination.maxChannelCount < 2) throw new Error('Stereo output is unavailable')
       this.detector.reset()
@@ -252,6 +287,8 @@ export class Session {
     this.epoch++
     this.closeSocket()
     this.stopPlayback()
+    this.context?.removeEventListener('statechange', this.contextChanged)
+    this.context = undefined
     this.worklet?.port.close()
     this.input?.disconnect()
     this.worklet?.disconnect()

@@ -23,6 +23,7 @@ function App() {
   const [testing, setTesting] = useState<Channel | null>(null)
   const [testError, setTestError] = useState('')
   const [showCaptions, setShowCaptions] = useState(true)
+  const [retryingModels, setRetryingModels] = useState(false)
   const [draft, setDraft] = useState<string | null>(null)
 
   useEffect(() => {
@@ -70,6 +71,27 @@ function App() {
     }
   }
 
+  async function retryModels() {
+    setRetryingModels(true)
+    try {
+      const response = await fetch('/api/models/retry', {method: 'POST', signal: AbortSignal.timeout(5000)})
+      if (response.ok) setReadiness(await response.json())
+      else if (response.status !== 409) throw new Error('Retry failed')
+    } catch {
+      setReadiness({state: 'error', message: 'Could not retry model setup. Check that Docker is running and try again.'})
+    } finally {
+      setRetryingModels(false)
+    }
+  }
+
+  function end() {
+    setDraft(null)
+    controller.end()
+    const current = audio.current
+    audio.current = null
+    void current?.close().catch(() => {})
+  }
+
   function start() {
     setTestError('')
     try {
@@ -81,7 +103,7 @@ function App() {
 
   const live = view.active
   const listening = view.state === 'Listening' && live
-  const canPick = ['Listening', 'Paused', 'Error'].includes(view.state)
+  const canPick = ['Listening', 'Playing Audio', 'Paused', 'Error'].includes(view.state)
   const receiving = view.state === 'Playing Audio' && view.caption ? (view.caption.speaker === 0 ? 1 : 0) : -1
   return (
     <div className="shell" data-live={live}>
@@ -90,7 +112,7 @@ function App() {
         <div className="intro">
           <div className="eyebrow"><Headphones size={15}/> SHARED LISTENING</div>
           <h1>{live ? 'Conversation' : 'One device.\nTwo voices.'}</h1>
-          <p>{live ? 'Take turns speaking. Tap a participant to change who speaks next.' : 'Share a pair of stereo earphones and speak in your own language.'}</p>
+          <p>{live ? 'Speak one at a time. Tap a participant to choose who speaks next.' : 'Share a pair of stereo earphones and speak in your own language.'}</p>
         </div>
 
         <section className="participants" aria-label="Participants">
@@ -144,7 +166,7 @@ function App() {
             <button className="small-button" disabled={!view.canRepeat} onClick={() => void controller.repeat()}><RotateCcw size={16}/> Repeat audio</button>
             <button className="small-button" disabled={!view.canCorrect || !listening} onClick={() => controller.correct()}>Correct last speaker</button>
             <button className="small-button" aria-pressed={showCaptions} disabled={draft !== null} onClick={() => setShowCaptions(value => !value)}><Captions size={16}/> Captions {showCaptions ? 'on' : 'off'}</button>
-            <button className="small-button end" onClick={() => { setDraft(null); controller.end() }}><Square size={14}/> End</button>
+            <button className="small-button end" onClick={end}><Square size={14}/> End</button>
           </div>
           {showCaptions && view.caption && <section className="captions" aria-label="Last translated turn">
             <div>
@@ -174,14 +196,19 @@ function App() {
                 </div>
               </form>}
             </div>
-            <div><h3>Translation · {languages[view.caption.target].name}</h3><p lang={view.caption.target}>{view.caption.translated}</p></div>
+            <div><h3>Translation · {languages[view.caption.target].name}</h3><p lang={view.caption.target}>{view.caption.translated || 'Translation needs correction.'}</p></div>
           </section>}
         </> : <>
-          {readiness.state !== 'ready' && <p className="readiness" role="status">{readiness.message}</p>}
+          {readiness.state !== 'ready' && <div className="readiness">
+            <p role="status">{readiness.message}</p>
+            {readiness.state === 'error' && <button className="small-button caption-action" disabled={retryingModels}
+              onClick={() => void retryModels()}>{retryingModels ? 'Retrying…' : 'Retry model setup'}</button>}
+          </div>}
           <div className="setup-action">
             <button className="primary" onClick={start} disabled={readiness.state !== 'ready' || !!testing || view.starting}>
               <Mic size={19}/>{view.starting ? 'Opening microphone…' : 'Start conversation'}
             </button>
+            {view.starting && <button className="small-button caption-action" onClick={end}>Cancel</button>}
             <p><Headphones size={14}/> Check that each test plays in just one earbud.</p>
           </div>
         </>}

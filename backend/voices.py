@@ -5,6 +5,8 @@ import re
 import unicodedata
 import wave
 
+from .assets import model_snapshot
+
 VOICE_MODELS = {
     "hi": (
         "csukuangfj/vits-piper-hi_IN-pratham-medium",
@@ -82,20 +84,17 @@ class MarathiVits:
 
 class NeuralVoices:
     def __init__(self, threads):
-        from pathlib import Path
 
         import sherpa_onnx
-        from huggingface_hub import snapshot_download
 
         self.voices = {}
         self.samples = {}
         phonemizer_data = None
         for language, (repo, revision, model, tokens, data) in VOICE_MODELS.items():
-            patterns = [model, tokens]
-            if data and phonemizer_data is None:
-                patterns.append(f"{data}/**")
-            path = Path(snapshot_download(repo, revision=revision, allow_patterns=patterns))
-            if data and phonemizer_data is None:
+            needs_data = bool(data and phonemizer_data is None)
+            path = model_snapshot(repo, revision, [model, tokens],
+                                  directory=data if needs_data else None, file_count=355)
+            if needs_data:
                 phonemizer_data = path / data
             voice_threads = max(1, min(threads, 2))
             if data:

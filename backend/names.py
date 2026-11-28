@@ -28,6 +28,7 @@ _ROMAN_SPELLINGS = {
     "हर्षद": "Harshad", "कुलकर्णी": "Kulkarni", "पाटील": "Patil",
     "पियूष": "Piyush", "पियुष": "Piyush", "देशमुख": "Deshmukh", "ओंकार": "Omkar",
 }
+_ROMAN_NAMES = {name.casefold() for name in _ROMAN_SPELLINGS.values()}
 _AMBIGUOUS = "|".join(_AMBIGUOUS_NAMES)
 _MARATHI_PERSON = (
     re.compile(
@@ -39,6 +40,11 @@ _MARATHI_PERSON = (
         rf"(?![\u0900-\u0963])"
     ),
 )
+
+
+def is_known_name(text):
+    name = text.strip().strip(".,!?।").casefold()
+    return name in _ROMAN_SPELLINGS or name in _ROMAN_NAMES
 
 
 @lru_cache(maxsize=1)

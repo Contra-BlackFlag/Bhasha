@@ -13,7 +13,7 @@ export function routeMono(context: AudioContext, source: AudioNode, channel: Cha
 
 export async function earbudTone(context: AudioContext, channel: Channel) {
   if (context.destination.maxChannelCount < 2) throw new Error('Stereo output is unavailable.')
-  await context.resume()
+  if (context.state !== 'running') await context.resume()
   const oscillator = context.createOscillator()
   const gain = context.createGain()
   const now = context.currentTime
@@ -24,8 +24,14 @@ export async function earbudTone(context: AudioContext, channel: Channel) {
   gain.gain.linearRampToValueAtTime(0, now + 0.47)
   oscillator.connect(gain)
   const disconnect = routeMono(context, gain, channel)
-  await new Promise<void>((resolve) => {
-    oscillator.onended = () => { oscillator.disconnect(); disconnect(); resolve() }
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => { oscillator.onended = null; oscillator.disconnect(); disconnect() }
+    const timeout = window.setTimeout(() => {
+      oscillator.stop()
+      cleanup()
+      reject(new Error('Earbud test stalled.'))
+    }, 4000)
+    oscillator.onended = () => { window.clearTimeout(timeout); cleanup(); resolve() }
     oscillator.start(now)
     oscillator.stop(now + 0.48)
   })
@@ -41,7 +47,9 @@ export async function earbudVoice(context: AudioContext, channel: Channel, langu
   const disconnect = routeMono(context, source, channel)
   await new Promise<void>((resolve, reject) => {
     const timeout = window.setTimeout(() => {
+      source.onended = null
       source.stop()
+      disconnect()
       reject(new Error('Voice sample playback stalled.'))
     }, (source.buffer!.duration + 3.5) * 1000)
     source.onended = () => {

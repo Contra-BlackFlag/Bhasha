@@ -1,11 +1,16 @@
 import asyncio
+import errno
 import json
 import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from time import monotonic
 
-from fastapi import FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
+from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
+from requests.exceptions import RequestException
+
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 
 from .models import (
@@ -31,29 +36,49 @@ class Runtime:
         self.status = {"state": "loading", "message": "Preparing speech models…"}
         self.pipeline = None
         self.voice_samples = {}
+        self.task = None
+
+    def start(self):
+        if self.pipeline is not None or (self.task is not None and not self.task.done()):
+            return False
+        self.status = {"state": "loading", "message": "Preparing speech models…"}
+        self.task = asyncio.create_task(self.load())
+        return True
 
     async def load(self):
+        start = monotonic()
+        self.voice_samples = {}
         try:
-            threads = max(1, int(os.getenv("CPU_THREADS", "4")))
-            self.status["message"] = "Preparing offline neural voices…"
-            speech = await asyncio.to_thread(NeuralVoices, threads)
+            threads = int(os.getenv("CPU_THREADS", "4"))
+            if not 1 <= threads <= 32:
+                raise ValueError("CPU_THREADS must be between 1 and 32")
+            components = []
+            for index, (name, factory) in enumerate((
+                ("neural voices", NeuralVoices), ("English recognition", Whisper),
+                ("Hindi and Marathi recognition", IndicSpeech), ("translation", NLLB),
+            ), 1):
+                self.status = {"state": "loading", "step": index, "total": 4,
+                               "message": f"Step {index} of 4 · Preparing {name}…"}
+                components.append(await asyncio.to_thread(factory, threads))
+            speech, english, indic, translation = components
+            self.pipeline = Pipeline(SignalCheck(), ConversationRecognition(english, indic), translation,
+                                     LlamaContext(os.getenv("LLAMA_URL", ""), os.getenv("LLAMA_SCOPE", "mixed")), speech)
             self.voice_samples = speech.samples
-            self.status["message"] = "Preparing English speech recognition…"
-            english = await asyncio.to_thread(Whisper, threads)
-            self.status["message"] = "Preparing Hindi and Marathi speech recognition…"
-            indic = await asyncio.to_thread(IndicSpeech, threads)
-            recognition = ConversationRecognition(english, indic)
-            self.status["message"] = "Preparing NLLB translation…"
-            translation = await asyncio.to_thread(NLLB, threads)
-            self.pipeline = Pipeline(SignalCheck(), recognition, translation,
-                                     LlamaContext(os.getenv("LLAMA_URL", "")), speech)
-            self.status = {"state": "ready", "message": "Offline models ready"}
-        except Exception:
-            log.exception("Model initialization failed")
-            self.status = {"state": "error", "message": (
-                "Models unavailable. Check Docker logs, disk space and internet access for the first download, "
-                "then restart the app. For offline mode, warm the model cache first."
-            )}
+            self.status = {"state": "ready", "message": "Offline models ready",
+                           "elapsed_seconds": round(monotonic() - start, 2)}
+        except Exception as exc:
+            log.exception("Model initialisation failed")
+            if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                message = "Model storage is full. Free space for the Docker model volume, then retry."
+            elif os.getenv("HF_HUB_OFFLINE", "0").upper() in {"1", "ON", "YES", "TRUE"} and isinstance(exc, LocalEntryNotFoundError):
+                message = "The offline model cache is incomplete. Start once with HF_HUB_OFFLINE=0 and internet access."
+            elif isinstance(exc, HfHubHTTPError) and exc.response is not None and exc.response.status_code in (401, 403, 404):
+                message = "A model download is unavailable or blocked. Check Docker logs and the pinned model repository, then retry."
+            elif isinstance(exc, (LocalEntryNotFoundError, HfHubHTTPError, RequestException)):
+                message = "A model download failed. Check Docker's internet access to Hugging Face, then retry."
+            else:
+                message = "Model initialisation failed. Check Docker logs for the model or configuration error, then retry."
+            self.status = {"state": "error", "message": message}
 
 
 runtime = Runtime()
@@ -62,11 +87,12 @@ runtime = Runtime()
 @asynccontextmanager
 async def lifespan(app):
     app.state.inference = asyncio.Lock()
-    task = asyncio.create_task(runtime.load())
+    runtime.start()
     try:
         yield
     finally:
-        task.cancel()
+        if runtime.task is not None:
+            runtime.task.cancel()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -79,6 +105,20 @@ def health():
 
 @app.get("/api/models")
 def readiness():
+    return runtime.status
+
+
+def trusted_origin(origin, host):
+    return origin in {f"http://{host}", f"https://{host}", "http://localhost:5173",
+                      "http://127.0.0.1:5173"}
+
+
+@app.post("/api/models/retry", status_code=202)
+async def retry_models(request: Request):
+    if not trusted_origin(request.headers.get("origin"), request.headers.get("host")):
+        raise HTTPException(status_code=403, detail="Retry must be initiated from the app.")
+    if not runtime.start():
+        raise HTTPException(status_code=409, detail="Models are already loading or ready.")
     return runtime.status
 
 
@@ -117,15 +157,19 @@ def decode_audio(payload, rate):
 async def conversation(ws: WebSocket):
     origin = ws.headers.get("origin")
     host = ws.headers.get("host")
-    if origin and origin not in {f"http://{host}", f"https://{host}", "http://localhost:5173",
-                                 "http://127.0.0.1:5173"}:
+    if origin and not trusted_origin(origin, host):
         await ws.close(code=1008)
         return
     await ws.accept()
     try:
         while True:
-            raw = await ws.receive_text()
+            message = await asyncio.wait_for(ws.receive(), timeout=15)
+            if message["type"] == "websocket.disconnect":
+                return
             try:
+                raw = message.get("text")
+                if raw is None or len(raw) > 4096:
+                    raise ValueError
                 turn = json.loads(raw)
                 if not isinstance(turn, dict) or turn.get("type") not in ("turn", "correction"):
                     raise ValueError
@@ -142,13 +186,26 @@ async def conversation(ws: WebSocket):
             except ValueError:
                 await ws.close(code=1003, reason="Invalid turn metadata")
                 return
-            payload = None if correction else await ws.receive_bytes()
+            payload = None
+            if not correction:
+                message = await asyncio.wait_for(ws.receive(), timeout=5)
+                if message["type"] == "websocket.disconnect":
+                    return
+                payload = message.get("bytes")
+                if payload is None:
+                    await ws.close(code=1003, reason="Expected microphone audio")
+                    return
             pipeline = runtime.pipeline
             if pipeline is None:
                 await ws.send_json({"type": "error", "message": runtime.status["message"]})
                 continue
             try:
-                async with app.state.inference:
+                try:
+                    await asyncio.wait_for(app.state.inference.acquire(), timeout=8)
+                except TimeoutError:
+                    await ws.send_json({"type": "repeat", "message": "The model server is busy. Please repeat in a moment."})
+                    continue
+                try:
                     if correction:
                         original = original.strip()
                     else:
@@ -157,11 +214,17 @@ async def conversation(ws: WebSocket):
                         original = await asyncio.to_thread(pipeline.recognise, audio, source)
                     await ws.send_json({"type": "state", "state": "Translating"})
                     translated, wav = await asyncio.to_thread(pipeline.render, original, source, target)
+                finally:
+                    app.state.inference.release()
                 await ws.send_json({"type": "result", "original": original, "translated": translated,
                                     "speaker": turn["speaker"], "channel": channel, "target": target})
                 await ws.send_bytes(wav)
             except RepeatTurn as exc:
-                await ws.send_json({"type": "repeat", "message": str(exc)})
+                retry = {"type": "repeat", "message": str(exc)}
+                if original:
+                    retry.update(original=original, translated="", speaker=turn["speaker"],
+                                 channel=channel, target=target)
+                await ws.send_json(retry)
             except WebSocketDisconnect:
                 raise
             except Exception:
@@ -170,6 +233,8 @@ async def conversation(ws: WebSocket):
                 await ws.send_json({"type": "error", "message": (
                     "The turn could not be processed. Resume to retry. Check model status if this continues."
                 )})
+    except TimeoutError:
+        await ws.close(code=1008, reason="Turn timed out")
     except (WebSocketDisconnect, RuntimeError):
         return
 
