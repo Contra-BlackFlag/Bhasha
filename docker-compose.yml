@@ -1,0 +1,22 @@
+services:
+  app:
+    build: .
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      HF_HOME: /models
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      HF_HUB_DISABLE_XET: "1"
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}
+      CPU_THREADS: ${CPU_THREADS:-4}
+      WHISPER_MODEL: ${WHISPER_MODEL:-small}
+      LLAMA_URL: ${LLAMA_URL:-}
+    volumes:
+      - models:/models
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:3000/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+volumes:
+  models:

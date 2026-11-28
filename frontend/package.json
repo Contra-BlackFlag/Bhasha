@@ -1,0 +1,8 @@
+{
+  "name": "bhasha",
+  "private": true,
+  "type": "module",
+  "scripts": {"dev":"vite --host 127.0.0.1","build":"tsc --noEmit && vite build","test":"node --experimental-strip-types --test src/*.test.mjs"},
+  "dependencies": {"react":"19.1.0","react-dom":"19.1.0","lucide-react":"0.468.0"},
+  "devDependencies": {"@types/react":"19.1.6","@types/react-dom":"19.1.5","@vitejs/plugin-react":"4.5.1","vite":"6.4.6","typescript":"5.8.3","tailwindcss":"4.1.8","@tailwindcss/vite":"4.1.8"}
+}
