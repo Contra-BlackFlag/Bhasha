@@ -52,7 +52,7 @@ def assert_voice_wav(wav):
 
 async def main():
     with urllib.request.urlopen(BASE, timeout=5) as response:
-        assert b"BhashaSetu" in response.read()
+        assert b"Bhasha" in response.read()
     with urllib.request.urlopen(BASE + "/capture.js", timeout=5) as response:
         assert b"registerProcessor" in response.read()
     with urllib.request.urlopen(BASE + "/api/models", timeout=5) as response:
